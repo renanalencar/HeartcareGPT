@@ -345,10 +345,224 @@ def assemble_qa(records: list[dict], raw_path: str, items_path: str) -> None:
     print(f"[qa] {len(items)} items -> {items_path} (rejected by validation: {rejected})")
 
 
+# ----------------------------------------------------------------- Template QA builder
+# No model calls. Closed-QA follows Figure 7 of the paper; open-QA answers and question wording
+# come from Table 9; reports are assembled from the structured labels.
+TEMPLATE_OUT = f"{OUT_DIR}/template_items.json"
+NORMAL = "No abnormality detected"
+TEMPLATE_CATS = {  # name in QA_TYPES, structured field, closed question wording, open question wording
+    "Diagnosis": ("diagnostic", "which diagnosis is most likely?",
+                  ["Given the ECG finding, please work through its features and classify the right shape and structure.",
+                   "Through meticulous examination of the patient's ECG sequence, please accurately determine the diagnosis that best defines it."]),
+    "Waveform": ("waveform", "which waveform abnormality is most likely?",
+                 ["Assign the waveform associated with the ECG characteristic.",
+                  "Given the ECG finding, please work through its features and classify the right shape and structure."]),
+    "Rhythm": ("rhythm", "which rhythm abnormality is most likely?",
+               ["What rhythm does the given ECG characteristic from the patient exhibit?",
+                "What pattern and timing does ECG interpretation exhibit?"]),
+}
+# Table 9 answer wording
+POSITIVE_ANSWERS = [
+    "Based on the ECG pattern, after thorough examination, the form is classified as {condition}.",
+    "The diagnostic classification observed in the given ECG observation suggests a evident link to suggestive of {condition}.",
+    "After systematic analysis, the ECG evaluation is classified as {condition}.",
+    "Clinical findings from this ECG assessment reinforce the presence of {condition} as an evident outcome.",
+    "The ECG signal shows evidence of {condition}.",
+]
+NEGATIVE_ANSWERS = [
+    "All leads demonstrate physiological waveforms, and the overall conclusion is a normal ECG.",
+    "Standard diagnostic criteria confirm that the signal is entirely normal, with no pathological findings.",
+    "No evidence of ST-segment elevation, depression, or T-wave inversions.",
+    "Healthy cardiac activity.",
+    "Heart rate is regular, with consistent P-P and R-R intervals.",
+]
+REPORT_QUESTIONS = [
+    "Please provide a comprehensive ECG interpretation for this {subject}.",
+    "Produce a detailed ECG analysis for this {subject}.",
+    "Generate a standardized ECG assessment report for this {subject}.",
+]
+FORECAST_QUESTION = "Predict the cardiac electrical activity in the next {n} seconds."
+
+
+def subject(r: dict) -> str:
+    sex = r["sex"].lower()
+    return f"{r['age']}-year-old {sex} patient" if r["age"] is not None else f"{sex} patient"
+
+
+PTBXL_NORMAL = "normal ecg"  # PTB-XL's own label for a normal tracing; folded into NORMAL
+
+
+def findings(d: dict) -> dict:
+    """Non-normal labels only; PTB-XL's 'normal ecg' is handled as the Normal option."""
+    return {k: p for k, p in d.items() if k != PTBXL_NORMAL and p > 0}
+
+
+def label_pool(records: list[dict], field: str) -> list[str]:
+    return sorted({k for r in records for k in findings(r[field])})
+
+
+def closed_item(r: dict, cat: str, field: str, pool: list[str], rnd: random.Random) -> dict:
+    """Figure 7: pick the top diagnosis at >=60; if none, the correct answer is the normal option.
+    Distractors never overlap with any label in the record, regardless of probability."""
+    _, closed_q, _ = TEMPLATE_CATS[cat]
+    d = findings(r[field])
+    above = [(p, k) for k, p in d.items() if p >= 60]
+    correct = max(above)[1] if above else NORMAL
+    own = set(d)
+    candidates = [k for k in pool if k not in own and k != correct and k != NORMAL]
+    n_pool = 3 if correct == NORMAL else 2  # when the correct answer is a finding, Normal is a distractor
+    distractors = rnd.sample(candidates, n_pool)
+    if correct != NORMAL:
+        distractors.append(NORMAL)
+    options = [correct] + distractors
+    rnd.shuffle(options)
+    letters = "ABCD"
+    opt_text = "; ".join(f"{letters[i]}: {o}" for i, o in enumerate(options))
+    answer = f"{letters[options.index(correct)]}: {correct}"
+    question = f"Based on the ECG signal of a {subject(r)}, {closed_q} {opt_text}"
+    return {"type": f"{cat}ClosedQA", "question": question, "answer": answer}
+
+
+def open_item(r: dict, cat: str, field: str, rnd: random.Random) -> dict:
+    _, _, open_qs = TEMPLATE_CATS[cat]
+    d = findings(r[field])
+    positives = sorted(k for k, p in d.items() if p >= 60)
+    if positives:
+        condition = " and ".join(positives)
+        answer = rnd.choice(POSITIVE_ANSWERS).format(condition=condition)
+    else:
+        answer = rnd.choice(NEGATIVE_ANSWERS)
+    question = f"Considering the ECG of a {subject(r)}. {rnd.choice(open_qs)}"
+    return {"type": f"{cat}OpenQA", "question": question, "answer": answer}
+
+
+def report_item(r: dict, rnd: random.Random) -> dict:
+    def listed(field: str) -> str:
+        pos = sorted(k for k, p in findings(r[field]).items() if p >= 60)
+        return ", ".join(pos) if pos else NORMAL.lower()
+
+    misc = ", ".join(r["misc"]) if r["misc"] else "none"
+    answer = (
+        f"Diagnosis: {listed('diagnostic')}. "
+        f"Waveform: {listed('waveform')}. "
+        f"Rhythm: {listed('rhythm')}. "
+        f"Other features: {misc}."
+    )
+    question = rnd.choice(REPORT_QUESTIONS).format(subject=subject(r))
+    return {"type": "ReportGeneration", "question": question, "answer": answer}
+
+
+def forecast_item(r: dict, rnd: random.Random) -> dict:
+    n = rnd.choice([2, 3, 4])
+    # The answer is the signal segment itself; the trainer's Beat forecast head produces it.
+    return {"type": "SignalForecasting", "question": FORECAST_QUESTION.format(n=n), "answer": "<prediction>",
+            "n_seconds": n}
+
+
+def cmd_templates(args) -> None:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    all_records = build_structured()
+    # Distractor pools come from the whole dataset, so a --limit test sees the same options as a full run.
+    pools = {cat: label_pool(all_records, field) for cat, (field, _, _) in TEMPLATE_CATS.items()}
+    records = all_records[: args.limit] if args.limit else all_records
+    final, rejected = [], 0
+    for r in records:
+        made = []
+        for cat, (field, _, _) in TEMPLATE_CATS.items():
+            rnd = random.Random(f"{r['ecg_id']}-{cat}")
+            made.append(closed_item(r, cat, field, pools[cat], rnd))
+            made.append(open_item(r, cat, field, rnd))
+        rnd = random.Random(f"{r['ecg_id']}-report")
+        made.append(report_item(r, rnd))
+        made.append(forecast_item(r, rnd))
+        for it in made:  # identity attached per item, so a rejected item cannot shift other records
+            if not validate_item(it):
+                rejected += 1
+                continue
+            final.append({**it, "ecg_id": r["ecg_id"], "filename": r["filename"], "row": r["row"],
+                          "split": r["split"], "label": ["signal"]})
+    with open(TEMPLATE_OUT, "w", encoding="utf-8") as f:
+        json.dump(final, f, ensure_ascii=False, indent=1)
+    from collections import Counter
+    print(f"[templates] {len(final)} items for {len(records)} records -> {TEMPLATE_OUT} (rejected: {rejected})")
+    print("[templates] by type:", dict(Counter(i["type"] for i in final)))
+
+
+# --------------------------------------------------------------------------- Demo
+DEMO_DIR = f"{OUT_DIR}/demo"
+
+
+def record_items(r: dict, pools: dict) -> list[dict]:
+    """The eight items for one record, built with the same seeds and order as cmd_templates."""
+    made = []
+    for cat, (field, _, _) in TEMPLATE_CATS.items():
+        rnd = random.Random(f"{r['ecg_id']}-{cat}")
+        made.append(closed_item(r, cat, field, pools[cat], rnd))
+        made.append(open_item(r, cat, field, rnd))
+    rnd = random.Random(f"{r['ecg_id']}-report")
+    made.append(report_item(r, rnd))
+    made.append(forecast_item(r, rnd))
+    return [it for it in made if validate_item(it)]
+
+
+def cmd_demo(args) -> None:
+    all_records = build_structured()
+    by_id = {r["ecg_id"]: r for r in all_records}
+    if args.ecg_id not in by_id:
+        raise SystemExit(f"ecg_id {args.ecg_id} is not in ptbxl_database.csv")
+    r = by_id[args.ecg_id]
+    pools = {cat: label_pool(all_records, field) for cat, (field, _, _) in TEMPLATE_CATS.items()}
+
+    # 1. Converter output
+    print(f"ECG {r['ecg_id']:05d}  (row {r['row']}, patient {r['patient_id']}, split {r['split']})")
+    print(f"Subject: {subject(r)}")
+    print("\n[1] Structured labels (probability per label)")
+    for name in ("diagnostic", "waveform", "rhythm"):
+        vals = ", ".join(f"{k} {v:.0f}" for k, v in sorted(r[name].items(), key=lambda kv: -kv[1])) or "none"
+        print(f"  {name:<10} {vals}")
+    print(f"  misc       {', '.join(r['misc']) or 'none'}")
+
+    # 2. Image
+    os.makedirs(DEMO_DIR, exist_ok=True)
+    img = f"{IMAGE_DIR}/{r['ecg_id']:05d}.png"
+    if not os.path.exists(img):
+        signals = np.load(SIGNAL_NPY, mmap_mode="r")
+        img = f"{DEMO_DIR}/{r['ecg_id']:05d}.png"
+        render_record((r["ecg_id"], np.array(signals[r["row"]], dtype=np.float32), img))
+    print(f"\n[2] 12-lead image: {img}")
+
+    # 3. Items
+    items = record_items(r, pools)
+    print(f"\n[3] QA items ({len(items)})")
+    for it in items:
+        print(f"  [{it['type']}]")
+        print(f"    Q: {it['question']}")
+        print(f"    A: {it['answer']}")
+
+    # Consistency with the full template run, if it has been produced
+    if os.path.exists(TEMPLATE_OUT):
+        with open(TEMPLATE_OUT, encoding="utf-8") as f:
+            full = [x for x in json.load(f) if x["ecg_id"] == r["ecg_id"]]
+        key = lambda x: (x["type"], x["question"], x["answer"])
+        print(f"\nMatches {TEMPLATE_OUT}: {[key(x) for x in full] == [key(x) for x in items]}")
+
+    out = f"{DEMO_DIR}/{r['ecg_id']:05d}.json"
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump({"ecg_id": r["ecg_id"], "labels": {k: r[k] for k in ("diagnostic", "waveform", "rhythm", "misc")},
+                   "image": img, "items": items}, f, ensure_ascii=False, indent=1)
+    print(f"\nSaved: {out}")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="stage", required=True)
     sub.add_parser("structure").set_defaults(fn=cmd_structure)
+    pt = sub.add_parser("templates", help="closed/open QA, reports and forecasts from templates (no model)")
+    pt.add_argument("--limit", type=int, default=0)
+    pt.set_defaults(fn=cmd_templates)
+    pd_ = sub.add_parser("demo", help="show one record end to end: labels, image, QA items")
+    pd_.add_argument("--ecg-id", type=int, required=True)
+    pd_.set_defaults(fn=cmd_demo)
     pi = sub.add_parser("images")
     pi.add_argument("--workers", type=int, default=8)
     pi.add_argument("--limit", type=int, default=0)
